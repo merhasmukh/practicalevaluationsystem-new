@@ -9,6 +9,7 @@ from services.core_services import (
     build_practical_import_template,
     create_practical,
     delete_practical,
+    duplicate_submissions_map,
     faculty_practicals,
     get_or_create_subject_header_config,
     get_student_subject_progress,
@@ -31,6 +32,10 @@ def _subject_labels(subjects: list[Subject]) -> dict[int, str]:
 
 
 def faculty_page(db, user) -> None:
+    if user and getattr(user, "role", None) and user.role.name == "External Examiner":
+        from ui.examiner import examiner_page
+        examiner_page(db, user)
+        return
     st.title("Faculty workspace")
     # require faculty access permission (faculty and administrators allowed)
     if not (user and (user.role and user.role.name in ["Faculty", "Administrator"] or has_permission(db, user, "faculty.access"))):
@@ -414,11 +419,18 @@ def _assignment_ui(db, user_id: int, subject_labels: dict[int, str]) -> None:
 
     st.markdown("---")
 
-    # Fetch students enrolled in this program and semester
-    student_query = select(Student).where(
-        (Student.program_id == prog_id) | ((Student.program_id.is_(None)) & (Student.program == prog_code)),
-        Student.semester == sem_val,
-    ).order_by(Student.enrollment_no)
+    # Fetch active students enrolled in this program and semester
+    from models.schema import User
+    student_query = (
+        select(Student)
+        .join(User, Student.user_id == User.id)
+        .where(
+            (Student.program_id == prog_id) | ((Student.program_id.is_(None)) & (Student.program == prog_code)),
+            Student.semester == sem_val,
+            User.is_active.is_(True),
+        )
+        .order_by(Student.enrollment_no)
+    )
     students = list(db.scalars(student_query))
 
     if not students:
@@ -497,8 +509,13 @@ def _evaluation_ui(db, user_id: int, subject_labels: dict[int, str]) -> None:
     if not filtered:
         st.info("No submissions for the selected subject.")
         return
+    dup_map = duplicate_submissions_map(db, [item.assignment.practical_id for item in filtered])
     submission_choices = {
-        item.id: f"{item.assignment.practical.subject.code} · P{item.assignment.practical.practical_number} · {item.assignment.student.enrollment_no}"
+        item.id: (
+            f"{item.assignment.practical.subject.code} · P{item.assignment.practical.practical_number} · "
+            f"{item.assignment.student.enrollment_no}"
+            + (" [⚠️ Duplicate URL]" if item.id in dup_map else "")
+        )
         for item in filtered
     }
     selected = st.selectbox("Submission to evaluate", list(submission_choices), format_func=lambda value: submission_choices[value], key="evaluate_submission_select")
@@ -533,6 +550,13 @@ def _evaluation_ui(db, user_id: int, subject_labels: dict[int, str]) -> None:
         available_grades = [g for g in VALID_GRADES if g != "A"]
     else:
         available_grades = VALID_GRADES
+
+    dup_peers = dup_map.get(submission.id, [])
+    if dup_peers:
+        peer_text = ", ".join(f"**{p['enrollment_no']}** ({p['full_name']})" for p in dup_peers)
+        st.warning(
+            f"⚠️ **Duplicate GitHub URL Detected:** The same link was also submitted for this practical by: {peer_text}."
+        )
 
     ai_key_remarks = f"ai_remarks_{submission.id}"
     ai_key_suggestions = f"ai_suggestions_{submission.id}"
@@ -818,6 +842,7 @@ def _student_reports_ui(db, user_id: int, subject_labels: dict[int, str]) -> Non
         if not student_assignments:
             st.info("This student has no assignments for this subject yet.")
         else:
+            drill_dup_map = duplicate_submissions_map(db, prac_ids_subj)
             for a in student_assignments:
                 prac = a.practical
                 sub  = a.submission
@@ -828,6 +853,7 @@ def _student_reports_ui(db, user_id: int, subject_labels: dict[int, str]) -> Non
                     "🟡" if sub else
                     "🔵"
                 )
+                dup_tag     = " · ⚠️ Duplicate URL" if (sub and sub.id in drill_dup_map) else ""
                 grade_str   = ev.grade if (ev and ev.published) else "—"
                 remarks_str = ev.remarks if (ev and ev.published) else "—"
 
@@ -836,6 +862,6 @@ def _student_reports_ui(db, user_id: int, subject_labels: dict[int, str]) -> Non
                     c1, c2, c3, c4 = st.columns([2, 4, 2, 2])
                     c1.markdown(f"**{pcode}**")
                     c2.markdown(prac.title)
-                    c3.markdown(f"{status_icon} Grade: **{grade_str}**")
+                    c3.markdown(f"{status_icon} Grade: **{grade_str}**{dup_tag}")
                     c4.markdown(f"Remarks: {remarks_str[:60] + '…' if len(remarks_str) > 60 else remarks_str}")
 

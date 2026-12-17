@@ -5,16 +5,18 @@ from reportlab.lib.pagesizes import A4
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from models.schema import Assignment, Evaluation, Student, Submission
+from models.schema import Assignment, Evaluation, Student, Submission, User
 
 
 def marks_dataframe(db: Session) -> pd.DataFrame:
     statement = (
         select(Student.enrollment_no, Student.user_id, Assignment.status, Submission.github_url, Evaluation.total_marks, Evaluation.grade)
         .select_from(Student)
+        .join(User, User.id == Student.user_id)
         .join(Assignment, Assignment.student_id == Student.id)
         .join(Submission, Submission.assignment_id == Assignment.id, isouter=True)
         .join(Evaluation, Evaluation.submission_id == Submission.id, isouter=True)
+        .where(User.is_active.is_(True))
     )
     rows = db.execute(statement).all()
     return pd.DataFrame(rows, columns=["Enrollment", "User ID", "Status", "GitHub URL", "Marks", "Grade"])

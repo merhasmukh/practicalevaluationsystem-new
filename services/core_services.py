@@ -12,7 +12,7 @@ import pandas as pd
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
-from services.auth_service import hash_password
+from services.auth_service import hash_password, verify_password
 from models.schema import (
     Assignment,
     AuditLog,
@@ -55,6 +55,56 @@ def _github_url_type(url: str) -> str:
     return "file" if GITHUB_FILE_RE.match(u) else "repo"
 
 
+def normalize_github_url(url: str) -> str:
+    """Normalize owner/repo casing and trailing slash while keeping file path case."""
+    u = (url or "").strip().rstrip("/")
+    if u.endswith(".git"):
+        u = u[:-4]
+    return re.sub(
+        r"^(https://(?:github\.com|raw\.githubusercontent\.com)/[^/]+/[^/]+)",
+        lambda m: m.group(1).lower(),
+        u,
+        flags=re.IGNORECASE,
+    )
+
+
+def verify_github_url_reachable(url: str, timeout: int = 5) -> tuple[bool, str | None]:
+    """Check if a GitHub repo or file URL is publicly reachable.
+
+    Raises ValueError on HTTP 401/403/404/410 or redirect to GitHub login.
+    Returns (True, warning_msg) on timeout, rate-limit (429), or 5xx network errors.
+    """
+    import requests
+
+    target = (url or "").strip()
+    blob_match = re.match(r"^https://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.*)$", target)
+    if blob_match:
+        owner, repo, branch, path = blob_match.groups()
+        target = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}"
+
+    headers = {"User-Agent": "TPEMS-LinkChecker/1.0"}
+    try:
+        resp = requests.head(target, allow_redirects=True, timeout=timeout, headers=headers)
+        if resp.status_code == 405:
+            resp = requests.get(target, allow_redirects=True, timeout=timeout, stream=True, headers=headers)
+            resp.close()
+
+        final_url = getattr(resp, "url", "") or ""
+        if resp.status_code in (401, 403) or final_url.startswith("https://github.com/login"):
+            raise ValueError("This GitHub link appears to be private or restricted. Please make the repository public before submitting.")
+        if resp.status_code in (404, 410):
+            raise ValueError(f"GitHub repository or file not found (HTTP {resp.status_code}). Check your URL and ensure the repository is public.")
+        if resp.status_code == 429 or resp.status_code >= 500:
+            return True, f"GitHub returned HTTP {resp.status_code}; link reachability could not be verified right now."
+        if 200 <= resp.status_code < 400:
+            return True, None
+        return True, f"GitHub returned unexpected status HTTP {resp.status_code}; please double-check your link."
+    except ValueError:
+        raise
+    except requests.RequestException:
+        return True, "Could not reach GitHub right now due to a network timeout. Submission saved, but please verify your link is public."
+
+
 GVP_STUDENT_EMAIL_RE = re.compile(r"^(\d{9}|\d{12})\.gvp@gujaratvidyapith\.org$", re.IGNORECASE)
 ENROLLMENT_NO_RE = re.compile(r"^(\d{9}|\d{12})$")
 VALID_GRADES = {"A", "B", "C", "D", "E", "F"}
@@ -66,8 +116,8 @@ def audit(db: Session, actor_id: int | None, action: str, entity: str, entity_id
 
 
 def assign_practical(db: Session, practical: Practical, actor_id: int, student_ids: list[int] | None = None) -> int:
-    """Create missing assignments for the given students (or every enrolled student)."""
-    statement = select(Student)
+    """Create missing assignments for the given active students (or every active enrolled student)."""
+    statement = select(Student).join(User, Student.user_id == User.id).where(User.is_active.is_(True))
     if student_ids:
         statement = statement.where(Student.id.in_(student_ids))
     students = db.scalars(statement).all()
@@ -87,7 +137,14 @@ def assign_practical(db: Session, practical: Practical, actor_id: int, student_i
     return created
 
 
-def save_submission(db: Session, assignment_id: int, github_url: str, actor_id: int, **fields) -> Submission:
+def save_submission(
+    db: Session,
+    assignment_id: int,
+    github_url: str,
+    actor_id: int,
+    verify_reachable: bool = False,
+    **fields,
+) -> Submission:
     """Persist a practical submission.
 
     *github_url* may be:
@@ -103,6 +160,9 @@ def save_submission(db: Session, assignment_id: int, github_url: str, actor_id: 
             "Enter a valid GitHub URL (repository root or a direct file link like "
             "https://github.com/user/repo/blob/main/Solution.java)."
         )
+    reachability_warning = None
+    if verify_reachable:
+        _, reachability_warning = verify_github_url_reachable(github_url)
     assignment = db.scalar(
         select(Assignment)
         .options(joinedload(Assignment.submission).joinedload(Submission.evaluation))
@@ -128,7 +188,57 @@ def save_submission(db: Session, assignment_id: int, github_url: str, actor_id: 
     audit(db, actor_id, "SUBMIT_REPOSITORY", "Assignment", assignment.id, f"[{url_type}] {submission.github_url}")
     db.commit()
     db.refresh(submission)
+    submission._reachability_warning = reachability_warning
     return submission
+
+
+def duplicate_submissions_map(db: Session, practical_ids: list[int]) -> dict[int, list[dict]]:
+    """Return {submission_id: [peer_info, ...]} for active-student submissions sharing a normalized GitHub URL in the same practical."""
+    from collections import defaultdict
+
+    if not practical_ids:
+        return {}
+    subs = list(
+        db.scalars(
+            select(Submission)
+            .join(Assignment, Assignment.id == Submission.assignment_id)
+            .join(Student, Student.id == Assignment.student_id)
+            .join(User, User.id == Student.user_id)
+            .options(
+                joinedload(Submission.assignment)
+                .joinedload(Assignment.student)
+                .joinedload(Student.user)
+            )
+            .where(Assignment.practical_id.in_(practical_ids), User.is_active.is_(True))
+        )
+    )
+    groups: dict[tuple[int, str], list[Submission]] = defaultdict(list)
+    for sub in subs:
+        norm = normalize_github_url(sub.github_url)
+        groups[(sub.assignment.practical_id, norm)].append(sub)
+
+    result: dict[int, list[dict]] = {}
+    for _, matching in groups.items():
+        if len(matching) <= 1:
+            continue
+        for sub in matching:
+            peers = [
+                {
+                    "submission_id": other.id,
+                    "enrollment_no": other.assignment.student.enrollment_no,
+                    "full_name": other.assignment.student.user.full_name if other.assignment.student.user else "-",
+                    "github_url": other.github_url,
+                }
+                for other in matching
+                if other.id != sub.id
+            ]
+            if peers:
+                result[sub.id] = peers
+    return result
+
+
+def find_duplicate_url_submissions(db: Session, submission: Submission) -> list[dict]:
+    return duplicate_submissions_map(db, [submission.assignment.practical_id]).get(submission.id, [])
 
 
 def delete_submission(db: Session, assignment_id: int, actor_id: int) -> None:
@@ -183,16 +293,152 @@ def grade_submission(db: Session, submission_id: int, evaluator_id: int, grade: 
 
 
 def dashboard_counts(db: Session) -> dict[str, int | float]:
+    active_students = select(func.count(Student.id)).join(User, Student.user_id == User.id).where(User.is_active.is_(True))
+    active_assignments = (
+        select(func.count(Assignment.id))
+        .join(Student, Assignment.student_id == Student.id)
+        .join(User, Student.user_id == User.id)
+        .where(User.is_active.is_(True))
+    )
+    active_submissions = (
+        select(func.count(Submission.id))
+        .join(Assignment, Submission.assignment_id == Assignment.id)
+        .join(Student, Assignment.student_id == Student.id)
+        .join(User, Student.user_id == User.id)
+        .where(User.is_active.is_(True))
+    )
+    active_evaluations = (
+        select(func.count(Evaluation.id))
+        .join(Submission, Evaluation.submission_id == Submission.id)
+        .join(Assignment, Submission.assignment_id == Assignment.id)
+        .join(Student, Assignment.student_id == Student.id)
+        .join(User, Student.user_id == User.id)
+        .where(User.is_active.is_(True))
+    )
     counts = {
-        "students": db.scalar(select(func.count(Student.id))) or 0,
-        "assignments": db.scalar(select(func.count(Assignment.id))) or 0,
-        "submissions": db.scalar(select(func.count(Submission.id))) or 0,
-        "evaluated": db.scalar(select(func.count(Evaluation.id))) or 0,
+        "students": db.scalar(active_students) or 0,
+        "assignments": db.scalar(active_assignments) or 0,
+        "submissions": db.scalar(active_submissions) or 0,
+        "evaluated": db.scalar(active_evaluations) or 0,
     }
     counts["pending"] = counts["assignments"] - counts["submissions"]
-    counts["late"] = db.scalar(select(func.count(Assignment.id)).where(Assignment.status == "Late")) or 0
-    counts["average"] = float(db.scalar(select(func.avg(Evaluation.total_marks))) or 0)
+    counts["late"] = db.scalar(active_assignments.where(Assignment.status == "Late")) or 0
+    counts["average"] = float(
+        db.scalar(
+            select(func.avg(Evaluation.total_marks))
+            .join(Submission, Evaluation.submission_id == Submission.id)
+            .join(Assignment, Submission.assignment_id == Assignment.id)
+            .join(Student, Assignment.student_id == Student.id)
+            .join(User, Student.user_id == User.id)
+            .where(User.is_active.is_(True))
+        )
+        or 0
+    )
     return counts
+
+
+def set_user_active_status(db: Session, user_id: int, is_active: bool, actor_id: int) -> User:
+    if user_id == actor_id and not is_active:
+        raise ValueError("You cannot deactivate your own account.")
+    user = db.get(User, user_id)
+    if not user:
+        raise ValueError("User not found.")
+    user.is_active = bool(is_active)
+    action = "ACTIVATE_USER" if user.is_active else "DEACTIVATE_USER"
+    audit(db, actor_id, action, "User", user.id, user.username)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+def bulk_set_students_active_status(db: Session, user_ids: list[int], is_active: bool, actor_id: int) -> int:
+    cleaned_ids = list(dict.fromkeys(int(uid) for uid in user_ids))
+    if not cleaned_ids:
+        raise ValueError("Select at least one student.")
+    if not is_active and actor_id in cleaned_ids:
+        raise ValueError("You cannot deactivate your own account.")
+    students = list(
+        db.scalars(
+            select(Student)
+            .options(joinedload(Student.user))
+            .where(Student.user_id.in_(cleaned_ids))
+        )
+    )
+    updated = 0
+    for stu in students:
+        if stu.user:
+            stu.user.is_active = bool(is_active)
+            updated += 1
+    action = "BULK_ACTIVATE_STUDENTS" if is_active else "BULK_DEACTIVATE_STUDENTS"
+    audit(db, actor_id, action, "User", None, f"count={updated}, ids={cleaned_ids}")
+    db.commit()
+    return updated
+
+
+def promote_students_semester(
+    db: Session,
+    program_id: int,
+    from_semester: int,
+    actor_id: int,
+    student_ids: list[int] | None = None,
+) -> dict[str, int]:
+    program = db.get(Program, program_id)
+    if not program:
+        raise ValueError("Programme not found.")
+    from_semester = int(from_semester)
+    if from_semester < 1 or from_semester > program.total_semesters:
+        raise ValueError(f"Semester must be between 1 and {program.total_semesters} for {program.code}.")
+
+    stmt = (
+        select(Student)
+        .join(User, Student.user_id == User.id)
+        .options(joinedload(Student.user))
+        .where(
+            (Student.program_id == program.id) | ((Student.program_id.is_(None)) & (Student.program == program.code)),
+            Student.semester == from_semester,
+            User.is_active.is_(True),
+        )
+    )
+    if student_ids is not None:
+        cleaned = [int(sid) for sid in student_ids]
+        if not cleaned:
+            raise ValueError("Select at least one student to promote.")
+        stmt = stmt.where(Student.id.in_(cleaned))
+
+    students = list(db.scalars(stmt))
+    if not students:
+        raise ValueError(f"No active students found in {program.code} Semester {from_semester}.")
+
+    if from_semester < program.total_semesters:
+        next_sem = from_semester + 1
+        for stu in students:
+            stu.semester = next_sem
+            stu.program_id = program.id
+            stu.program = program.code
+        audit(
+            db,
+            actor_id,
+            "PROMOTE_SEMESTER",
+            "Program",
+            program.id,
+            f"{program.code}: Sem {from_semester} -> Sem {next_sem} ({len(students)} students)",
+        )
+        db.commit()
+        return {"promoted": len(students), "graduated_deactivated": 0, "to_semester": next_sem}
+
+    for stu in students:
+        if stu.user:
+            stu.user.is_active = False
+    audit(
+        db,
+        actor_id,
+        "GRADUATE_DEACTIVATE_STUDENTS",
+        "Program",
+        program.id,
+        f"{program.code}: Sem {from_semester} graduated/deactivated ({len(students)} students)",
+    )
+    db.commit()
+    return {"promoted": 0, "graduated_deactivated": len(students), "to_semester": from_semester}
 
 
 def ensure_role(db: Session, role_name: str) -> Role:
@@ -1218,13 +1464,19 @@ def delete_program(db: Session, program_id: int, actor_id: int) -> None:
 
 
 def submissions_for_faculty(db: Session, faculty_id: int, subject_id: int | None = None) -> list[Submission]:
-    """Unpublished (or published) submissions belonging to practicals on subjects assigned to the faculty member."""
+    """Unpublished (or published) submissions belonging to active students on subjects assigned to the faculty member."""
     statement = (
         select(Submission)
         .join(Assignment, Assignment.id == Submission.assignment_id)
+        .join(Student, Student.id == Assignment.student_id)
+        .join(User, User.id == Student.user_id)
         .join(Practical, Practical.id == Assignment.practical_id)
         .join(FacultySubject, FacultySubject.subject_id == Practical.subject_id)
-        .where(FacultySubject.faculty_id == faculty_id, Assignment.status.in_(["Submitted", "Late"]))
+        .where(
+            FacultySubject.faculty_id == faculty_id,
+            Assignment.status.in_(["Submitted", "Late"]),
+            User.is_active.is_(True),
+        )
     )
     if subject_id:
         statement = statement.where(Practical.subject_id == subject_id)
@@ -1335,7 +1587,9 @@ def get_student_subject_progress(
     subq = (
         select(Assignment.student_id)
         .join(Practical, Practical.id == Assignment.practical_id)
-        .where(Practical.subject_id == subject_id)
+        .join(Student, Student.id == Assignment.student_id)
+        .join(User, User.id == Student.user_id)
+        .where(Practical.subject_id == subject_id, User.is_active.is_(True))
         .distinct()
     )
     if student_id:
@@ -1350,7 +1604,7 @@ def get_student_subject_progress(
     result = []
     for sid in student_ids:
         stu: Student | None = db.get(Student, sid)
-        if not stu:
+        if not stu or not stu.user or not stu.user.is_active:
             continue
 
         # Assignments for this student in this subject
@@ -1415,4 +1669,128 @@ def remove_signature_image(path: str | None) -> None:
             os.remove(path)
         except OSError:
             pass
+
+
+def unlock_user_account(db: Session, user_id: int, actor_id: int) -> User:
+    """Clear lockout flags and failed-attempt counters for a locked user account."""
+    target = db.get(User, user_id)
+    if not target:
+        raise ValueError("User not found.")
+    target.account_locked = False
+    target.failed_attempts = 0
+    audit(db, actor_id, "UNLOCK_ACCOUNT", "User", target.id, target.username)
+    db.commit()
+    db.refresh(target)
+    return target
+
+
+def change_user_password(
+    db: Session,
+    user_id: int,
+    current_password: str,
+    new_password: str,
+    confirm_password: str,
+) -> None:
+    """Verify current password, validate new password, update hash, and audit."""
+    target = db.get(User, user_id)
+    if not target:
+        raise ValueError("User not found.")
+    if not verify_password(current_password, target.password_hash):
+        raise ValueError("Current password is incorrect.")
+    if not new_password or len(new_password) < 6:
+        raise ValueError("New password must be at least 6 characters long.")
+    if new_password != confirm_password:
+        raise ValueError("New passwords do not match.")
+    target.password_hash = hash_password(new_password)
+    audit(db, target.id, "CHANGE_PASSWORD", "User", target.id, target.username)
+    db.commit()
+
+
+def update_user_signature(
+    db: Session,
+    user_id: int,
+    file_bytes: bytes | None = None,
+    filename: str = "",
+    remove: bool = False,
+) -> str | None:
+    """Upload or remove the evaluator's default profile digital signature."""
+    import os
+
+    target = db.get(User, user_id)
+    if not target:
+        raise ValueError("User not found.")
+    if remove:
+        remove_signature_image(target.signature_image_path)
+        target.signature_image_path = None
+        audit(db, target.id, "REMOVE_SIGNATURE", "User", target.id, target.username)
+        db.commit()
+        return None
+    if not file_bytes:
+        raise ValueError("Choose a signature image file (PNG, JPG, JPEG, or WEBP).")
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext not in {".png", ".jpg", ".jpeg", ".webp"}:
+        raise ValueError("Signature file must be PNG, JPG, JPEG, or WEBP.")
+    old_path = target.signature_image_path
+    saved_path = save_signature_image(file_bytes, filename, "user", target.id)
+    if old_path and old_path != saved_path:
+        remove_signature_image(old_path)
+    target.signature_image_path = saved_path
+    audit(db, target.id, "UPDATE_SIGNATURE", "User", target.id, target.username)
+    db.commit()
+    return saved_path
+
+
+def external_examiner_subjects(db: Session, examiner_id: int) -> tuple[list[Subject], bool]:
+    """Return (subjects, is_assigned_scoped) for an External Examiner."""
+    assigned = subjects_for_faculty(db, examiner_id)
+    if assigned:
+        return assigned, True
+    all_subjects = list(
+        db.scalars(
+            select(Subject)
+            .options(joinedload(Subject.department), joinedload(Subject.program))
+            .order_by(Subject.code)
+        )
+    )
+    return all_subjects, False
+
+
+def external_examiner_subject_ids(db: Session, examiner_id: int) -> tuple[set[int], bool]:
+    assigned = faculty_subject_ids(db, examiner_id)
+    if assigned:
+        return assigned, True
+    return set(db.scalars(select(Subject.id))), False
+
+
+def submissions_for_examiner(
+    db: Session,
+    subject_ids: set[int] | list[int],
+    subject_id: int | None = None,
+) -> list[Submission]:
+    """Read-only viva submission list (submitted, late, or evaluated) for active students."""
+    if not subject_ids:
+        return []
+    stmt = (
+        select(Submission)
+        .join(Submission.assignment)
+        .join(Assignment.practical)
+        .join(Assignment.student)
+        .join(Student.user)
+        .options(
+            joinedload(Submission.assignment).joinedload(Assignment.practical).joinedload(Practical.subject),
+            joinedload(Submission.assignment).joinedload(Assignment.student).joinedload(Student.user),
+            joinedload(Submission.evaluation).joinedload(Evaluation.evaluator),
+        )
+        .where(
+            Practical.subject_id.in_(subject_ids),
+            Assignment.status.in_(["Submitted", "Late", "Evaluated"]),
+            User.is_active.is_(True),
+        )
+        .order_by(Practical.subject_id, Practical.practical_number, Student.enrollment_no)
+    )
+    if subject_id:
+        stmt = stmt.where(Practical.subject_id == subject_id)
+    return list(db.scalars(stmt))
+
+
 

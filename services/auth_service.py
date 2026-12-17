@@ -113,6 +113,8 @@ def verify_password_reset(db: Session, token: str) -> User | None:
     if pr.expires_at < utc_now():
         return None
     user = db.get(User, pr.user_id)
+    if not user or not user.is_active:
+        return None
     return user
 
 

@@ -1,9 +1,10 @@
 import pandas as pd
 import streamlit as st
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import joinedload
 from services.auth_service import hash_password
-from models.schema import Department, Permission, Program, Role, Subject, User
+from models.schema import AuditLog, Department, LoginLog, Permission, Program, Role, Subject, User
 from ui.reports import excel_report, marks_dataframe, pdf_report
 from services.core_services import (
     assign_faculty_subjects,
@@ -11,6 +12,7 @@ from services.core_services import (
     build_bulk_import_template,
     build_subject_import_template,
     bulk_assign_subjects_to_program,
+    bulk_set_students_active_status,
     create_program,
     delete_department,
     delete_program,
@@ -19,6 +21,9 @@ from services.core_services import (
     faculty_subject_ids,
     import_bulk_users_from_dataframe,
     import_subjects_from_dataframe,
+    promote_students_semester,
+    set_user_active_status,
+    unlock_user_account,
     update_program,
     validate_bulk_user_import,
     validate_subject_import,
@@ -49,11 +54,12 @@ def _subject_labels(db) -> dict[int, str]:
 
 def _faculty_users(db) -> list[User]:
     faculty_role_id = _role_id(db, "Faculty")
+    examiner_role_id = _role_id(db, "External Examiner")
     admin_role_id = _role_id(db, "Administrator")
-    role_ids = [r for r in [faculty_role_id, admin_role_id] if r is not None]
+    role_ids = [r for r in [faculty_role_id, examiner_role_id, admin_role_id] if r is not None]
     return list(
         db.scalars(
-            select(User).where(User.role_id.in_(role_ids)).order_by(User.full_name)
+            select(User).options(joinedload(User.role)).where(User.role_id.in_(role_ids)).order_by(User.full_name)
         )
     )
 
@@ -383,7 +389,7 @@ def _faculty_crud(db, user_id: int) -> None:
         rows = []
         for member in faculty:
             assigned = sorted(link.subject.code for link in member.faculty_subjects)
-            rows.append({"Name": member.full_name, "Username": member.username, "Email": member.email, "Assigned subjects": ", ".join(assigned) or "—", "Active": "Yes" if member.is_active else "No"})
+            rows.append({"Name": member.full_name, "Username": member.username, "Role": member.role.name if member.role else "-", "Email": member.email, "Assigned subjects": ", ".join(assigned) or "—", "Active": "Yes" if member.is_active else "No"})
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
     else:
         st.info("No faculty accounts yet. Create one below.")
@@ -486,19 +492,33 @@ def _user_crud(db, user_id: int) -> None:
             if not programs_list:
                 st.info("No programmes configured yet.")
             else:
-                prog_filter_labels = {p.id: f"{p.code} · {p.name}" for p in programs_list}
-                prog_filter_id = st.selectbox(
-                    "Filter by Programme",
-                    [None] + list(prog_filter_labels),
-                    format_func=lambda v: "All Programmes" if v is None else prog_filter_labels[v],
-                    key="student_prog_filter",
-                )
+                fcol1, fcol2 = st.columns(2)
+                with fcol1:
+                    prog_filter_labels = {p.id: f"{p.code} · {p.name}" for p in programs_list}
+                    prog_filter_id = st.selectbox(
+                        "Filter by Programme",
+                        [None] + list(prog_filter_labels),
+                        format_func=lambda v: "All Programmes" if v is None else prog_filter_labels[v],
+                        key="student_prog_filter",
+                    )
+                with fcol2:
+                    student_status_filter = st.selectbox(
+                        "Account status",
+                        ["Active", "Deactivated", "All"],
+                        index=0,
+                        key="student_status_filter",
+                    )
                 filtered_students = [
                     s for s in all_students
-                    if prog_filter_id is None or s.program_id == prog_filter_id
+                    if (prog_filter_id is None or s.program_id == prog_filter_id)
+                    and (
+                        student_status_filter == "All"
+                        or (student_status_filter == "Active" and s.user and s.user.is_active)
+                        or (student_status_filter == "Deactivated" and s.user and not s.user.is_active)
+                    )
                 ]
                 if not filtered_students:
-                    st.info("No students enrolled in this programme yet.")
+                    st.info("No students found for the selected programme and status.")
                 else:
                     # Group by semester
                     from itertools import groupby
@@ -518,6 +538,109 @@ def _user_crud(db, user_id: int) -> None:
                                     "Active": "Yes" if (s.user and s.user.is_active) else "No",
                                 })
                             st.dataframe(pd.DataFrame(rows_data), hide_index=True, width="stretch")
+
+                st.markdown("**Bulk Activate / Deactivate Students**")
+                st.caption("Select multiple students using checkboxes to activate or deactivate accounts in one step. Deactivated students cannot sign in and are hidden across all system views, assignments, dashboards, and reports.")
+                if filtered_students:
+                    select_all_bulk = st.checkbox("Select all shown students", value=False, key="bulk_stu_select_all")
+                    bulk_df = pd.DataFrame([
+                        {
+                            "Select": select_all_bulk,
+                            "UserID": s.user_id,
+                            "Enrollment No.": s.enrollment_no,
+                            "Name": s.user.full_name if s.user else "—",
+                            "Programme": s.program_ref.code if s.program_ref else s.program or "—",
+                            "Semester": s.semester,
+                            "Status": "Active" if (s.user and s.user.is_active) else "Deactivated",
+                        }
+                        for s in filtered_students
+                        if s.user
+                    ])
+                    edited_bulk = st.data_editor(
+                        bulk_df,
+                        hide_index=True,
+                        width="stretch",
+                        column_config={
+                            "Select": st.column_config.CheckboxColumn("Select", default=False),
+                            "UserID": None,
+                        },
+                        disabled=["Enrollment No.", "Name", "Programme", "Semester", "Status"],
+                        key="bulk_student_active_editor",
+                    )
+                    selected_bulk_uids = edited_bulk.loc[edited_bulk["Select"] == True, "UserID"].tolist()
+                    bcol1, bcol2 = st.columns(2)
+                    with bcol1:
+                        if st.button("Activate selected students", type="primary", key="btn_bulk_activate_stu"):
+                            try:
+                                count = bulk_set_students_active_status(db, selected_bulk_uids, True, user_id)
+                                st.success(f"Activated {count} student account(s).")
+                                _trigger_refresh()
+                            except ValueError as error:
+                                st.error(str(error))
+                    with bcol2:
+                        if st.button("Deactivate selected students", type="secondary", key="btn_bulk_deactivate_stu"):
+                            try:
+                                count = bulk_set_students_active_status(db, selected_bulk_uids, False, user_id)
+                                st.success(f"Deactivated {count} student account(s).")
+                                _trigger_refresh()
+                            except ValueError as error:
+                                st.error(str(error))
+
+                with st.expander("🎓 Semester Promotion & Batch Rollover", expanded=False):
+                    st.caption("Promote active students from one semester to the next. Final-semester students are marked as graduated (deactivated) on rollover.")
+                    pcol1, pcol2 = st.columns(2)
+                    with pcol1:
+                        promo_prog_id = st.selectbox(
+                            "Programme",
+                            list(prog_filter_labels),
+                            format_func=prog_filter_labels.get,
+                            key="promo_prog_select",
+                        )
+                    promo_prog = db.get(Program, promo_prog_id)
+                    max_promo_sem = promo_prog.total_semesters if promo_prog else 4
+                    with pcol2:
+                        promo_sem = st.selectbox(
+                            "Current Semester",
+                            list(range(1, max_promo_sem + 1)),
+                            format_func=lambda s: f"Semester {s}" + (" (Final)" if s == max_promo_sem else ""),
+                            key="promo_sem_select",
+                        )
+                    cohort_active = [
+                        s for s in all_students
+                        if (s.program_id == promo_prog_id or (s.program_id is None and promo_prog and s.program == promo_prog.code))
+                        and s.semester == promo_sem
+                        and s.user and s.user.is_active
+                    ]
+                    if not cohort_active:
+                        st.info(f"No active students in {promo_prog.code if promo_prog else ''} Semester {promo_sem}.")
+                    else:
+                        if promo_sem >= max_promo_sem:
+                            st.warning(f"Final semester: promoting will deactivate selected graduating student(s) out of {len(cohort_active)} active student(s) (reversible via Activate).")
+                        else:
+                            st.info(f"Will promote selected active student(s) from {promo_prog.code} Sem {promo_sem} → Sem {promo_sem + 1}.")
+                        cohort_labels = {s.id: f"{s.enrollment_no} · {s.user.full_name}" for s in cohort_active}
+                        promote_all = st.checkbox(f"Select all {len(cohort_active)} active student(s)", value=True, key="promo_all_chk")
+                        if promote_all:
+                            promo_student_ids = list(cohort_labels.keys())
+                        else:
+                            promo_student_ids = st.multiselect(
+                                "Choose students to promote",
+                                list(cohort_labels.keys()),
+                                default=list(cohort_labels.keys()),
+                                format_func=cohort_labels.get,
+                                key="promo_stu_multiselect",
+                            )
+                        btn_txt = "Graduate & Deactivate Selected" if promo_sem >= max_promo_sem else "Promote Selected Students"
+                        if st.button(btn_txt, type="primary", key="btn_promote_semester"):
+                            try:
+                                res = promote_students_semester(db, promo_prog_id, promo_sem, user_id, student_ids=promo_student_ids)
+                                if res["graduated_deactivated"]:
+                                    st.success(f"Graduated & deactivated {res['graduated_deactivated']} student(s).")
+                                else:
+                                    st.success(f"Promoted {res['promoted']} student(s) to Semester {res['to_semester']}.")
+                                _trigger_refresh()
+                            except ValueError as error:
+                                st.error(str(error))
         with all_tab:
             st.dataframe(
                 pd.DataFrame(
@@ -762,9 +885,13 @@ def administrator_page(db, user: User) -> None:
         st.error("You do not have permission to access the Administrator page.")
         return
     st.caption("Manage master data, faculty, user accounts, and evaluation reports.")
-    master_tab, faculty_tab, users_tab, import_tab, reports_tab, perm_tab = st.tabs(["Master data", "Faculty", "Users", "Import", "Reports", "Permissions"])
+    master_tab, faculty_tab, users_tab, import_tab, reports_tab, perm_tab, security_tab = st.tabs(
+        ["Master data", "Faculty", "Users", "Import", "Reports", "Permissions", "Security & Audit"]
+    )
     with perm_tab:
         _permissions_ui(db, user.id)
+    with security_tab:
+        _security_audit_ui(db, user.id)
     with master_tab:
         program_tab, department_tab, subject_tab = st.tabs(["Programmes", "Departments", "Subjects"])
         with program_tab:
@@ -814,3 +941,142 @@ def _permissions_ui(db, user_id: int) -> None:
                 grant_role_permission(db, db.get(Role, rid), db.get(Permission, selected_perm))
             _commit_with_audit(db, user_id, "GRANT_PERMISSION", "Permission", selected_perm, f"roles={selected_roles}")
             st.success("Permission granted to selected roles.")
+
+
+def _security_audit_ui(db, user_id: int) -> None:
+    st.subheader("Security & Audit")
+    st.caption("Inspect locked accounts, system audit trail, and user login history.")
+
+    # ── Locked Accounts ─────────────────────────────────────────────────────
+    st.markdown("#### Locked accounts")
+    locked_users = list(
+        db.scalars(
+            select(User)
+            .options(joinedload(User.role))
+            .where(User.account_locked.is_(True))
+            .order_by(User.username)
+        )
+    )
+    if not locked_users:
+        st.info("No locked user accounts.")
+    else:
+        for lu in locked_users:
+            with st.container(border=True):
+                c1, c2, c3, c4 = st.columns([2.2, 2.2, 1.4, 1.4])
+                c1.markdown(f"**{lu.username}**  \n{lu.full_name}")
+                c2.write(f"{lu.email or '-'}\nRole: {lu.role.name if lu.role else '-'}")
+                c3.write(f"Failed attempts: {lu.failed_attempts}")
+                if c4.button("Unlock account", key=f"unlock_user_{lu.id}", width="stretch"):
+                    try:
+                        unlock_user_account(db, lu.id, user_id)
+                        st.success(f"Account '{lu.username}' unlocked.")
+                        _trigger_refresh()
+                    except ValueError as err:
+                        st.error(str(err))
+
+    st.divider()
+
+    # ── Audit Trail ─────────────────────────────────────────────────────────
+    st.markdown("#### Audit trail")
+    actor_ids = [aid for aid in db.scalars(select(AuditLog.actor_id).where(AuditLog.actor_id.is_not(None)).distinct()) if aid is not None]
+    actor_users = list(db.scalars(select(User).where(User.id.in_(actor_ids)).order_by(User.username))) if actor_ids else []
+    actor_options = {0: "All actors", **{u.id: f"{u.username} ({u.full_name})" for u in actor_users}}
+    distinct_actions = [a for a in db.scalars(select(AuditLog.action).distinct().order_by(AuditLog.action)) if a]
+
+    ac1, ac2, ac3 = st.columns(3)
+    selected_actor_id = ac1.selectbox("Actor", list(actor_options.keys()), format_func=lambda k: actor_options[k], key="audit_actor_filter")
+    selected_action = ac2.selectbox("Action", ["All"] + distinct_actions, key="audit_action_filter")
+    audit_search = ac3.text_input("Search audit logs", placeholder="Entity, details, or username", key="audit_search_filter").strip()
+
+    audit_stmt = select(AuditLog).options(joinedload(AuditLog.actor)).order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+    if selected_actor_id:
+        audit_stmt = audit_stmt.where(AuditLog.actor_id == selected_actor_id)
+    if selected_action != "All":
+        audit_stmt = audit_stmt.where(AuditLog.action == selected_action)
+    if audit_search:
+        pattern = f"%{audit_search}%"
+        audit_stmt = audit_stmt.outerjoin(User, AuditLog.actor_id == User.id).where(
+            or_(
+                AuditLog.entity.ilike(pattern),
+                AuditLog.details.ilike(pattern),
+                AuditLog.action.ilike(pattern),
+                User.username.ilike(pattern),
+                User.full_name.ilike(pattern),
+            )
+        )
+    audit_rows = list(db.scalars(audit_stmt.limit(500)))
+    audit_records = [
+        {
+            "Timestamp": row.created_at.strftime("%Y-%m-%d %H:%M:%S") if row.created_at else "",
+            "Actor": f"{row.actor.username} ({row.actor.full_name})" if row.actor else "System",
+            "Action": row.action,
+            "Entity": row.entity,
+            "Entity ID": row.entity_id or "",
+            "Details": row.details or "",
+        }
+        for row in audit_rows
+    ]
+    audit_df = pd.DataFrame(audit_records)
+    st.caption(f"Showing {len(audit_df)} latest audit record(s) (max 500).")
+    if audit_df.empty:
+        st.info("No audit records match the current filters.")
+    else:
+        st.dataframe(audit_df, width="stretch", hide_index=True)
+        st.download_button(
+            "Download audit CSV",
+            audit_df.to_csv(index=False).encode("utf-8"),
+            file_name="audit_logs.csv",
+            mime="text/csv",
+            key="download_audit_csv",
+        )
+
+    st.divider()
+
+    # ── Login History ───────────────────────────────────────────────────────
+    st.markdown("#### Login history")
+    distinct_statuses = [s for s in db.scalars(select(LoginLog.status).distinct().order_by(LoginLog.status)) if s]
+    lc1, lc2 = st.columns(2)
+    login_search = lc1.text_input("Search login history", placeholder="Username, IP, browser, or OS", key="login_search_filter").strip()
+    selected_status = lc2.selectbox("Status", ["All"] + distinct_statuses, key="login_status_filter")
+
+    login_stmt = select(LoginLog).options(joinedload(LoginLog.user)).order_by(LoginLog.login_time.desc(), LoginLog.id.desc())
+    if selected_status != "All":
+        login_stmt = login_stmt.where(LoginLog.status == selected_status)
+    if login_search:
+        pattern = f"%{login_search}%"
+        login_stmt = login_stmt.outerjoin(User, LoginLog.user_id == User.id).where(
+            or_(
+                LoginLog.username.ilike(pattern),
+                LoginLog.ip_address.ilike(pattern),
+                LoginLog.browser.ilike(pattern),
+                LoginLog.os.ilike(pattern),
+                User.full_name.ilike(pattern),
+            )
+        )
+    login_rows = list(db.scalars(login_stmt.limit(500)))
+    login_records = [
+        {
+            "Login time": row.login_time.strftime("%Y-%m-%d %H:%M:%S") if row.login_time else "",
+            "Logout time": row.logout_time.strftime("%Y-%m-%d %H:%M:%S") if row.logout_time else "-",
+            "Username": row.username,
+            "Role": row.role or "-",
+            "Status": row.status,
+            "IP address": row.ip_address or "-",
+            "Browser": row.browser or "-",
+            "OS": row.os or "-",
+        }
+        for row in login_rows
+    ]
+    login_df = pd.DataFrame(login_records)
+    st.caption(f"Showing {len(login_df)} latest login event(s) (max 500).")
+    if login_df.empty:
+        st.info("No login history records match the current filters.")
+    else:
+        st.dataframe(login_df, width="stretch", hide_index=True)
+        st.download_button(
+            "Download login history CSV",
+            login_df.to_csv(index=False).encode("utf-8"),
+            file_name="login_logs.csv",
+            mime="text/csv",
+            key="download_login_csv",
+        )

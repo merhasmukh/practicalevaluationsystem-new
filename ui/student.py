@@ -63,9 +63,13 @@ def _render_submission_form(db, assignment: Assignment, student: Student, defaul
                     assignment.id,
                     url,
                     student.user_id,
+                    verify_reachable=True,
                     branch=branch,
                     documentation=notes,
                 )
+                reach_warn = getattr(submission, "_reachability_warning", None)
+                if reach_warn:
+                    st.warning(reach_warn)
                 if submission.is_late:
                     st.warning("Late submission recorded ⚠️ Your submission was accepted but marked as late.")
                 else:

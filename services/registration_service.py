@@ -94,10 +94,14 @@ def register_student(
     # ── Duplicate checks ──────────────────────────────────────────────────────
     existing_email = db.scalar(select(User).where(func.lower(User.email) == email))
     if existing_email:
+        if not existing_email.is_active:
+            return None, "Your account has been deactivated. Please contact the administrator."
         return None, "An account with this email address already exists. Please sign in instead."
 
     existing_username = db.scalar(select(User).where(User.username == enrollment_no))
     if existing_username:
+        if not existing_username.is_active:
+            return None, "Your account has been deactivated. Please contact the administrator."
         return None, (
             f"An account with enrollment number '{enrollment_no}' already exists. "
             "Please sign in with your enrollment number and password."
@@ -105,6 +109,8 @@ def register_student(
 
     existing_enrollment = db.scalar(select(Student).where(Student.enrollment_no == enrollment_no))
     if existing_enrollment:
+        if existing_enrollment.user and not existing_enrollment.user.is_active:
+            return None, "Your account has been deactivated. Please contact the administrator."
         return None, f"Enrollment number '{enrollment_no}' is already registered."
 
     # ── Create User + Student ─────────────────────────────────────────────────

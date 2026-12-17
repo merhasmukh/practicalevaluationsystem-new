@@ -21,6 +21,7 @@ from services.core_services import (
     grade_submission,
     import_practicals_from_dataframe,
     save_submission,
+    set_user_active_status,
     subjects_for_faculty,
     submissions_for_faculty,
     update_practical,
@@ -687,3 +688,264 @@ def test_delete_submission_blocked_for_other_student():
 
     with pytest.raises(ValueError, match="only delete your own submission"):
         delete_submission(db, assignment.id, world["other_student"].user_id)
+
+
+def test_deactivated_student_hidden_and_blocked():
+    from models.schema import Program
+    from services.auth_service import authenticate, create_password_reset, verify_password_reset
+    from services.core_services import create_program, dashboard_counts, get_student_subject_progress
+    from services.oauth_service import register_google_student
+    from services.registration_service import register_student
+    from ui.reports import marks_dataframe
+
+    db = setup_db()
+    world = seed_world(db)
+    prog = create_program(db, "MCA", "Master of Computer Applications", department_id=world["department"].id)
+    assign_faculty_subjects(db, world["faculty"].id, [world["subject"].id], world["admin"].id)
+
+    # Create a GVP-format active student via self-registration
+    stu_user, err = register_student(
+        db,
+        email="250160450888.gvp@gujaratvidyapith.org",
+        password="password123",
+        confirm_password="password123",
+        full_name="Active Stu",
+        program_id=prog.id,
+        semester=1,
+    )
+    assert err is None
+    stu = stu_user.student
+
+    p = create_practical(db, world["subject"].id, "P1", "d", "A", date.today() + timedelta(days=5), world["faculty"].id)
+    assert assign_practical(db, p, world["faculty"].id) == 3
+
+    a_stu = db.scalar(select(Assignment).where(Assignment.practical_id == p.id, Assignment.student_id == stu.id))
+    a_other = db.scalar(select(Assignment).where(Assignment.practical_id == p.id, Assignment.student_id == world["student"].id))
+    save_submission(db, a_stu.id, "https://github.com/example/stu", stu_user.id)
+    save_submission(db, a_other.id, "https://github.com/example/other", world["student"].user_id)
+    _, reset_tok = create_password_reset(db, stu_user)
+    db.commit()
+
+    # Deactivate student
+    set_user_active_status(db, stu_user.id, False, world["admin"].id)
+
+    # Blocked from auth, reset, self-reg, google onboarding
+    assert authenticate(db, stu_user.username, "password123") is None
+    assert verify_password_reset(db, reset_tok) is None
+    _, reg_err = register_student(db, "250160450888.gvp@gujaratvidyapith.org", "password123", "password123", "Active Stu", prog.id, 1)
+    assert "deactivated" in reg_err.lower()
+    _, g_err = register_google_student(db, {"email": "250160450888.gvp@gujaratvidyapith.org", "name": "Active Stu"}, prog.id, 1)
+    assert "deactivated" in g_err.lower()
+
+    # Hidden from faculty queue, progress, dashboard counts, reports, and new assignments
+    assert stu.id not in {s.assignment.student_id for s in submissions_for_faculty(db, world["faculty"].id)}
+    assert stu.id not in {r["student_id"] for r in get_student_subject_progress(db, world["subject"].id)}
+    assert dashboard_counts(db)["students"] == 2
+    assert "250160450888" not in set(marks_dataframe(db)["Enrollment"])
+
+    p2 = create_practical(db, world["subject"].id, "P2", "d", "A", date.today() + timedelta(days=6), world["faculty"].id)
+    assert assign_practical(db, p2, world["faculty"].id) == 2
+
+    # Reactivate restores visibility
+    set_user_active_status(db, stu_user.id, True, world["admin"].id)
+    assert stu.id in {r["student_id"] for r in get_student_subject_progress(db, world["subject"].id)}
+    assert dashboard_counts(db)["students"] == 3
+
+
+def test_bulk_toggle_and_semester_promotion():
+    from services.core_services import (
+        bulk_set_students_active_status,
+        create_program,
+        promote_students_semester,
+    )
+
+    db = setup_db()
+    world = seed_world(db)
+    prog = create_program(db, "MCA", "Master of Computer Applications", total_semesters=4, department_id=world["department"].id)
+    world["student"].program_id = prog.id
+    world["student"].program = "MCA"
+    world["other_student"].program_id = prog.id
+    world["other_student"].program = "MCA"
+    db.commit()
+
+    # Bulk deactivate and re-activate
+    assert bulk_set_students_active_status(db, [world["student"].user_id, world["other_student"].user_id], False, world["admin"].id) == 2
+    db.refresh(world["student"].user)
+    db.refresh(world["other_student"].user)
+    assert world["student"].user.is_active is False and world["other_student"].user.is_active is False
+
+    assert bulk_set_students_active_status(db, [world["student"].user_id, world["other_student"].user_id], True, world["admin"].id) == 2
+    db.refresh(world["student"].user)
+    db.refresh(world["other_student"].user)
+    assert world["student"].user.is_active is True and world["other_student"].user.is_active is True
+
+    # Promote only student from Sem 1 -> Sem 2
+    res1 = promote_students_semester(db, prog.id, 1, world["admin"].id, student_ids=[world["student"].id])
+    assert res1 == {"promoted": 1, "graduated_deactivated": 0, "to_semester": 2}
+    db.refresh(world["student"])
+    db.refresh(world["other_student"])
+    assert world["student"].semester == 2
+    assert world["other_student"].semester == 1
+
+    # Final semester graduation deactivates
+    world["student"].semester = prog.total_semesters
+    db.commit()
+    res_grad = promote_students_semester(db, prog.id, prog.total_semesters, world["admin"].id, student_ids=[world["student"].id])
+    assert res_grad == {"promoted": 0, "graduated_deactivated": 1, "to_semester": 4}
+    db.refresh(world["student"].user)
+    assert world["student"].user.is_active is False
+
+
+def test_github_url_reachability_and_duplicate_detection():
+    from unittest.mock import patch
+    import requests as req_lib
+    from services.core_services import duplicate_submissions_map, normalize_github_url
+
+    db = setup_db()
+    world = seed_world(db)
+    p = create_practical(db, world["subject"].id, "Integrity", "d", "A", date.today() + timedelta(days=5), world["faculty"].id)
+    p2 = create_practical(db, world["subject"].id, "Other", "d", "A", date.today() + timedelta(days=5), world["faculty"].id)
+    assign_practical(db, p, world["faculty"].id)
+    assign_practical(db, p2, world["faculty"].id)
+
+    a1 = db.scalar(select(Assignment).where(Assignment.practical_id == p.id, Assignment.student_id == world["student"].id))
+    a2 = db.scalar(select(Assignment).where(Assignment.practical_id == p.id, Assignment.student_id == world["other_student"].id))
+    a1_p2 = db.scalar(select(Assignment).where(Assignment.practical_id == p2.id, Assignment.student_id == world["student"].id))
+
+    assert normalize_github_url("https://github.com/User/Repo/") == normalize_github_url("https://github.com/user/repo")
+
+    class FakeResp:
+        def __init__(self, status_code, url="https://github.com/user/repo"):
+            self.status_code = status_code
+            self.url = url
+        def close(self):
+            pass
+
+    with patch("requests.head", return_value=FakeResp(404)):
+        with pytest.raises(ValueError, match="HTTP 404"):
+            save_submission(db, a1.id, "https://github.com/user/missing", world["student"].user_id, verify_reachable=True)
+
+    with patch("requests.head", return_value=FakeResp(403)):
+        with pytest.raises(ValueError, match="private"):
+            save_submission(db, a1.id, "https://github.com/user/private", world["student"].user_id, verify_reachable=True)
+
+    with patch("requests.head", side_effect=req_lib.Timeout("timeout")):
+        sub1 = save_submission(db, a1.id, "https://github.com/User/Shared/", world["student"].user_id, verify_reachable=True)
+    assert getattr(sub1, "_reachability_warning", None) is not None
+
+    with patch("requests.head", return_value=FakeResp(200)):
+        sub2 = save_submission(db, a2.id, "https://github.com/user/shared", world["other_student"].user_id, verify_reachable=True)
+    assert getattr(sub2, "_reachability_warning", None) is None
+
+    sub_other = save_submission(db, a1_p2.id, "https://github.com/user/shared", world["student"].user_id)
+
+    dup_map = duplicate_submissions_map(db, [p.id, p2.id])
+    assert sub1.id in dup_map and sub2.id in dup_map
+    assert sub_other.id not in dup_map
+    assert dup_map[sub1.id][0]["enrollment_no"] == world["other_student"].enrollment_no
+
+
+def test_unlock_user_account_resets_lockout_and_audits():
+    from models.schema import AuditLog
+    from services.auth_service import authenticate, hash_password
+    from services.core_services import unlock_user_account
+
+    db = setup_db()
+    world = seed_world(db)
+    stu_user = world["student"].user
+    stu_user.password_hash = hash_password("Secret@123")
+    stu_user.account_locked = True
+    stu_user.failed_attempts = 5
+    db.commit()
+
+    # Locked account cannot authenticate even with right password
+    assert authenticate(db, stu_user.username, "Secret@123") is None
+
+    # Admin unlocks account -> clears lockout, resets failed_attempts, creates UNLOCK_ACCOUNT audit entry
+    unlocked = unlock_user_account(db, stu_user.id, world["admin"].id)
+    assert unlocked.account_locked is False
+    assert unlocked.failed_attempts == 0
+
+    audit_entry = db.scalar(
+        select(AuditLog).where(AuditLog.action == "UNLOCK_ACCOUNT", AuditLog.entity == "User", AuditLog.entity_id == stu_user.id)
+    )
+    assert audit_entry is not None
+    assert audit_entry.actor_id == world["admin"].id
+
+    # Subsequent authentication succeeds
+    authed = authenticate(db, stu_user.username, "Secret@123")
+    assert authed is not None and authed.id == stu_user.id
+
+    with pytest.raises(ValueError, match="User not found"):
+        unlock_user_account(db, 999999, world["admin"].id)
+
+
+def test_profile_password_signature_and_external_examiner_scoping(tmp_path, monkeypatch):
+    from models.schema import AuditLog
+    from services.core_services import (
+        change_user_password,
+        external_examiner_subjects,
+        submissions_for_examiner,
+        update_user_signature,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    db = setup_db()
+    world = seed_world(db)
+
+    stu_user = world["student"].user
+    stu_user.password_hash = hash_password("oldpass12")
+    db.commit()
+
+    # Invalid current password / short password / mismatch rejected
+    with pytest.raises(ValueError, match="Current password"):
+        change_user_password(db, stu_user.id, "wrong", "newpass12", "newpass12")
+    with pytest.raises(ValueError, match="at least 6"):
+        change_user_password(db, stu_user.id, "oldpass12", "123", "123")
+    with pytest.raises(ValueError, match="do not match"):
+        change_user_password(db, stu_user.id, "oldpass12", "newpass12", "different")
+
+    # Valid change updates hash and audits
+    change_user_password(db, stu_user.id, "oldpass12", "newpass12", "newpass12")
+    db.refresh(stu_user)
+    assert verify_password("newpass12", stu_user.password_hash)
+    assert db.scalar(select(AuditLog).where(AuditLog.actor_id == stu_user.id, AuditLog.action == "CHANGE_PASSWORD")) is not None
+
+    # Profile digital signature upload & removal
+    ext_role = ensure_role(db, "External Examiner")
+    ext_user = User(username="ext_user", full_name="Examiner", email="ext@x.org", password_hash=hash_password("extpass12"), role=ext_role)
+    db.add(ext_user)
+    db.commit()
+
+    with pytest.raises(ValueError, match="PNG"):
+        update_user_signature(db, ext_user.id, b"not-an-image", "sig.txt")
+
+    saved_path = update_user_signature(db, ext_user.id, b"\x89PNG\r\n\x1a\n", "sig.png")
+    db.refresh(ext_user)
+    assert saved_path and ext_user.signature_image_path == saved_path
+    update_user_signature(db, ext_user.id, remove=True)
+    db.refresh(ext_user)
+    assert ext_user.signature_image_path is None
+
+    # External Examiner scoping & read-only submissions query
+    p1 = create_practical(db, world["subject"].id, "Viva P1", "d", "A", date.today() + timedelta(days=5), world["faculty"].id)
+    p2 = create_practical(db, world["other_subject"].id, "Viva P2", "d", "A", date.today() + timedelta(days=5), world["faculty"].id)
+    assign_practical(db, p1, world["faculty"].id)
+    assign_practical(db, p2, world["faculty"].id)
+    a1 = db.scalar(select(Assignment).where(Assignment.practical_id == p1.id, Assignment.student_id == world["student"].id))
+    a2 = db.scalar(select(Assignment).where(Assignment.practical_id == p2.id, Assignment.student_id == world["student"].id))
+    save_submission(db, a1.id, "https://github.com/u/p1", world["student"].user_id)
+    save_submission(db, a2.id, "https://github.com/u/p2", world["student"].user_id)
+
+    all_subjs, scoped_flag = external_examiner_subjects(db, ext_user.id)
+    assert scoped_flag is False
+    assert {s.id for s in all_subjs} == {world["subject"].id, world["other_subject"].id}
+    assert len(submissions_for_examiner(db, {s.id for s in all_subjs})) == 2
+
+    assign_faculty_subjects(db, ext_user.id, [world["subject"].id], world["admin"].id)
+    scoped_subjs, scoped_flag2 = external_examiner_subjects(db, ext_user.id)
+    assert scoped_flag2 is True
+    assert [s.id for s in scoped_subjs] == [world["subject"].id]
+    assert len(submissions_for_examiner(db, {s.id for s in scoped_subjs})) == 1
+
+

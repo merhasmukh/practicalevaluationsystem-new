@@ -231,9 +231,10 @@ def register_google_student(
         db.add(user)
         db.flush()
     else:
+        if not user.is_active:
+            return None, "Your account has been deactivated. Please contact the administrator."
         user.full_name = name
         user.role_id = student_role.id
-        user.is_active = True
 
     # Link or update Student profile
     student = db.scalar(select(Student).where(Student.user_id == user.id))
@@ -288,6 +289,8 @@ def register_google_faculty(
     # Check if user already exists (should not happen, but be safe)
     existing = db.scalar(select(User).where(func.lower(User.email) == email.lower()))
     if existing:
+        if not existing.is_active:
+            return None, "Your account has been deactivated. Please contact the administrator."
         # Already exists — just log them in
         reset_failed_attempts(db, existing)
         existing.last_login = utc_now()

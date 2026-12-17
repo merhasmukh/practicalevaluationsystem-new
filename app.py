@@ -4,8 +4,10 @@ from core.database import SessionLocal, init_db, run_migrations
 from ui.auth import render_login
 from models.schema import User
 from ui.admin import administrator_page
+from ui.examiner import examiner_page
 from ui.faculty import faculty_page
 from ui.dashboard import dashboard, student_dashboard
+from ui.profile import profile_page
 from ui.student import student_page
 from core.config import settings
 from core.session_manager import verify_session_token, create_session_token
@@ -166,9 +168,10 @@ with SessionLocal() as db:
             except Exception:
                 pass
         user = db.get(User, st.session_state.user_id)
-        if not user:
-            st.session_state.user_id = None
+        if not user or not user.is_active or user.account_locked:
+            st.session_state.clear()
             st.query_params.clear()
+            st.error("Your account has been deactivated or locked. Please contact the administrator.")
             st.rerun()
       # brand header removed
         with st.sidebar:
@@ -189,13 +192,19 @@ with SessionLocal() as db:
             active_view = user.role.name
 
           if active_view == "Administrator":
-            workspace_options = ["Dashboard", "Administration"]
+            workspace_options = ["Dashboard", "Administration", "Profile"]
             welcome = "Manages master data, faculty, and users."
           elif active_view == "Faculty":
-            workspace_options = ["Dashboard", "My subjects"]
+            workspace_options = ["Dashboard", "My subjects", "Profile"]
             welcome = "Works within the subjects assigned to you."
+          elif active_view == "External Examiner":
+            workspace_options = ["Dashboard", "Viva workspace", "Profile"]
+            welcome = "Read-only viva, AI question, and marks review."
+          elif active_view == "Coordinator":
+            workspace_options = ["Dashboard", "Administration", "My subjects", "Profile"]
+            welcome = "Coordinates department academics and evaluations."
           else:
-            workspace_options = ["Dashboard", "Practicals"]
+            workspace_options = ["Dashboard", "Practicals", "Profile"]
             welcome = ""
 
           if welcome:
@@ -218,15 +227,19 @@ with SessionLocal() as db:
                     st.error("Your student profile is incomplete. Please contact the administrator.")
             else:
                 dashboard(db, user, active_role=active_view)
-        elif page == "Administration" and user.role.name == "Administrator" and active_view == "Administrator":
+        elif page == "Administration" and active_view in {"Administrator", "Coordinator"} and user.role.name in {"Administrator", "Coordinator"}:
             administrator_page(db, user)
-        elif page == "My subjects" and user.role.name in ["Faculty", "Administrator"]:
+        elif page == "My subjects" and user.role.name in ["Faculty", "Administrator", "Coordinator"]:
             faculty_page(db, user)
+        elif page == "Viva workspace" and user.role.name in ["External Examiner", "Faculty", "Administrator", "Coordinator"]:
+            examiner_page(db, user)
         elif page == "Practicals" and user.role.name == "Student":
             if user.student:
                 student_page(db, user.student)
             else:
                 st.error("Your student profile is incomplete. Please contact the administrator.")
+        elif page == "Profile":
+            profile_page(db, user)
         else:
             st.error("You do not have permission to access this page.")
             

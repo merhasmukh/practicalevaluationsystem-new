@@ -116,15 +116,22 @@ def dashboard(db, user: User, active_role: str | None = None, *args, **kwargs) -
         dashboard_view = "Existing system"
 
     if dashboard_view != "Interactive analytics":
-        if effective_role == "Faculty":
+        if effective_role in {"Faculty", "External Examiner"}:
             st.subheader("Subject analytics overview")
             from models.schema import Practical
-            from services.core_services import faculty_subject_ids
-            
-            subject_ids = faculty_subject_ids(db, user.id)
+            from services.core_services import external_examiner_subject_ids, faculty_subject_ids
+
+            if effective_role == "External Examiner":
+                subject_ids, _ = external_examiner_subject_ids(db, user.id)
+            else:
+                subject_ids = faculty_subject_ids(db, user.id)
             if subject_ids:
                 faculty_assignments = db.scalars(
-                    select(Assignment).join(Assignment.practical).where(Practical.subject_id.in_(subject_ids))
+                    select(Assignment)
+                    .join(Assignment.practical)
+                    .join(Assignment.student)
+                    .join(Student.user)
+                    .where(Practical.subject_id.in_(subject_ids), User.is_active.is_(True))
                 ).all()
                 
                 subject_stats = {}
@@ -181,11 +188,14 @@ def dashboard(db, user: User, active_role: str | None = None, *args, **kwargs) -
         status_filter = st.selectbox("Status", ["All", "Assigned", "Submitted", "Late", "Evaluated"], index=0)
 
         from models.schema import Practical
-        from services.core_services import faculty_subject_ids
+        from services.core_services import external_examiner_subject_ids, faculty_subject_ids
         
-        query = select(Assignment).join(Assignment.practical).join(Assignment.student).join(Student.user)
+        query = select(Assignment).join(Assignment.practical).join(Assignment.student).join(Student.user).where(User.is_active.is_(True))
         if effective_role == "Faculty":
             subject_ids = faculty_subject_ids(db, user.id)
+            query = query.where(Practical.subject_id.in_(subject_ids))
+        elif effective_role == "External Examiner":
+            subject_ids, _ = external_examiner_subject_ids(db, user.id)
             query = query.where(Practical.subject_id.in_(subject_ids))
         assignments = db.scalars(query.order_by(Assignment.deadline)).all()
         filtered = []
@@ -221,11 +231,14 @@ def dashboard(db, user: User, active_role: str | None = None, *args, **kwargs) -
         return
 
     from models.schema import Practical
-    from services.core_services import faculty_subject_ids
+    from services.core_services import external_examiner_subject_ids, faculty_subject_ids
     
-    query = select(Assignment).order_by(Assignment.assigned_at)
+    query = select(Assignment).join(Assignment.student).join(Student.user).where(User.is_active.is_(True)).order_by(Assignment.assigned_at)
     if effective_role == "Faculty":
         subject_ids = faculty_subject_ids(db, user.id)
+        query = query.join(Assignment.practical).where(Practical.subject_id.in_(subject_ids))
+    elif effective_role == "External Examiner":
+        subject_ids, _ = external_examiner_subject_ids(db, user.id)
         query = query.join(Assignment.practical).where(Practical.subject_id.in_(subject_ids))
     base_assignments = db.scalars(query).all()
     if not base_assignments:
